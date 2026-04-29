@@ -327,14 +327,15 @@ def _month_bounds(date_ddmmyyyy):
 
 
 class InmetFetcher:
-    def __init__(self, headless=True, db_path="inmet_cache.db", lazy_client=True, verbose=False):
+    def __init__(self, headless=True, db_path="inmet_cache.db", lazy_client=True, verbose=False, chrome_version=147):
         self.verbose = verbose
-        self._log(f"init: db_path={db_path} headless={headless} lazy_client={lazy_client}")
+        self._log(f"init: db_path={db_path} headless={headless} lazy_client={lazy_client} chrome_version={chrome_version}")
         self.db = WeatherDB(db_path)
         self._log("WeatherDB ready")
         self.catalog = StationCatalog.load()
         self._log(f"StationCatalog loaded ({len(self.catalog.stations)} stations)")
         self._headless = headless
+        self._chrome_version = chrome_version
         self._client = None
         if not lazy_client:
             self._ensure_client()
@@ -346,7 +347,7 @@ class InmetFetcher:
     def _ensure_client(self):
         if self._client is None:
             self._log("starting InmetClient (Chrome) ...")
-            self._client = InmetClient(headless=self._headless)
+            self._client = InmetClient(headless=self._headless, chrome_version=self._chrome_version)
             self._log("InmetClient ready")
         return self._client
 
