@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+inmet_cache.db
+inmet_cache.db-journal
+inmet_cache.db-wal
+inmet_cache.db-shm
+CLAUDE.md
