@@ -2,6 +2,7 @@ import csv
 import json
 import math
 import os
+import signal
 import sqlite3
 from datetime import datetime
 
@@ -225,72 +226,165 @@ class StationCatalog:
         return [s for _, s in eligible]
 
 
-class InmetClient:
-    def __init__(self, headless=True, chrome_version=147):
-        self.options = uc.ChromeOptions()
-        if headless:
-            self.options.add_argument("--headless=new")
-        self.options.add_argument("--no-sandbox")
-        self.options.add_argument("--disable-dev-shm-usage")
-        self.options.set_capability("unhandledPromptBehavior", "dismiss")
-        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
-        self.options.add_argument(f"user-agent={ua}")
+PAGE_URL = "https://tempo.inmet.gov.br/TabelaEstacoes/A001"
+RELOAD_EVERY = 50  # reload the page every N successful fetches to avoid grecaptcha/JS-heap stalls
 
-        self.driver = uc.Chrome(options=self.options, version_main=chrome_version)
+
+class InmetClient:
+    def __init__(self, headless=True, chrome_version=147, reload_every=RELOAD_EVERY):
+        self.headless = headless
+        self.chrome_version = chrome_version
+        self.reload_every = reload_every
+        self._fetch_count = 0
+        self.driver = None
+        self.wait = None
+        self._start_driver()
+
+    def _build_options(self):
+        opts = uc.ChromeOptions()
+        if self.headless:
+            opts.add_argument("--headless=new")
+        opts.add_argument("--no-sandbox")
+        opts.add_argument("--disable-dev-shm-usage")
+        opts.set_capability("unhandledPromptBehavior", "dismiss")
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+        opts.add_argument(f"user-agent={ua}")
+        return opts
+
+    def _start_driver(self):
+        self.driver = uc.Chrome(options=self._build_options(), version_main=self.chrome_version)
         self.wait = WebDriverWait(self.driver, 25)
-        self.driver.get("https://tempo.inmet.gov.br/TabelaEstacoes/A001")
+        self.driver.set_script_timeout(60)
+        self._fetch_count = 0
+        self._load_page()
+
+    def _kill_driver(self):
+        # The chromedriver process may itself be hung; driver.quit() blocks on
+        # an HTTP call to it. Kill the OS process directly, then best-effort quit().
+        d = self.driver
+        if d is None:
+            return
+        try:
+            service = getattr(d, "service", None)
+            proc = getattr(service, "process", None) if service else None
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        try:
+            browser_pid = getattr(d, "browser_pid", None)
+            if browser_pid:
+                try:
+                    os.kill(browser_pid, signal.SIGKILL)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        try:
+            d.quit()
+        except Exception:
+            pass
+
+        self.driver = None
+        self.wait = None
+
+    def _restart_driver(self):
+        print(" [!] Reiniciando Chrome (driver hung)...")
+        self._kill_driver()
+        self._start_driver()
+        print(" [+] Chrome reiniciado com sucesso.")
+
+    def _load_page(self):
+        self.driver.get(PAGE_URL)
+        try:
+            self.driver.switch_to.alert.dismiss()
+        except Exception:
+            pass
+        self.wait.until(
+            lambda d: d.execute_script(
+                "return typeof grecaptcha !== 'undefined' && typeof grecaptcha.execute !== 'undefined'"
+            )
+        )
+
+    def _reload(self):
+        try:
+            self._load_page()
+            self._fetch_count = 0
+        except Exception as e:
+            print(f" [!] Falha ao recarregar página INMET: {e} — reiniciando driver.")
+            self._restart_driver()
 
     def fetch(self, station_id, start_date, end_date):
-        try:
-            self.wait.until(
-                lambda d: d.execute_script(
-                    "return typeof grecaptcha !== 'undefined' && typeof grecaptcha.execute !== 'undefined'"
-                )
-            )
+        if self.reload_every and self._fetch_count >= self.reload_every:
+            self._reload()
 
-            script = """
-            const callback = arguments[arguments.length - 1];
-            const station = arguments[2];
-            const d_ini = arguments[0];
-            const d_fim = arguments[1];
+        script = """
+        const callback = arguments[arguments.length - 1];
+        const station = arguments[2];
+        const d_ini = arguments[0];
+        const d_fim = arguments[1];
 
-            const randStr = (len) => {
-                const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-                return Array.from({length: len}, () => chars.charAt(Math.floor(Math.random() * chars.length))).join('');
-            };
+        const randStr = (len) => {
+            const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+            return Array.from({length: len}, () => chars.charAt(Math.floor(Math.random() * chars.length))).join('');
+        };
 
-            const rawVro = randStr(50);
-            const vro = btoa(rawVro);
-            const decvro = btoa(randStr(50)).slice(0,-1);
-            const generatedSeed = rawVro + '&' + decvro + vro;
+        const rawVro = randStr(50);
+        const vro = btoa(rawVro);
+        const decvro = btoa(randStr(50)).slice(0,-1);
+        const generatedSeed = rawVro + '&' + decvro + vro;
 
-            grecaptcha.ready(function() {
-                grecaptcha.execute('6LdqhOkjAAAAAHqjdF9WSjtatHC0bEohqmvrADrL', {action: 'create_comment'})
-                .then(function(token) {
-                    fetch("https://apitempo.inmet.gov.br/estacao/front/", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                            data_inicio: d_ini, data_fim: d_fim,
-                            estacao: station, seed: generatedSeed, gcap: token
-                        })
+        grecaptcha.ready(function() {
+            grecaptcha.execute('6LdqhOkjAAAAAHqjdF9WSjtatHC0bEohqmvrADrL', {action: 'create_comment'})
+            .then(function(token) {
+                fetch("https://apitempo.inmet.gov.br/estacao/front/", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        data_inicio: d_ini, data_fim: d_fim,
+                        estacao: station, seed: generatedSeed, gcap: token
                     })
-                    .then(r => r.json())
-                    .then(data => callback(data))
-                    .catch(e => callback({error: e.message}));
-                });
+                })
+                .then(r => r.json())
+                .then(data => callback(data))
+                .catch(e => callback({error: e.message}));
             });
-            """
-            result = self.driver.execute_async_script(script, start_date, end_date, station_id)
+        });
+        """
 
-        except UnexpectedAlertPresentException:
+        max_attempts = 3
+        last_err = None
+        for attempt in range(max_attempts):
             try:
-                self.driver.switch_to.alert.dismiss()
-            except Exception:
-                pass
-            return []
-        except Exception as e:
-            print(f" [!] Erro no Fetcher: {e}")
+                self.wait.until(
+                    lambda d: d.execute_script(
+                        "return typeof grecaptcha !== 'undefined' && typeof grecaptcha.execute !== 'undefined'"
+                    )
+                )
+                result = self.driver.execute_async_script(script, start_date, end_date, station_id)
+                self._fetch_count += 1
+                break
+            except UnexpectedAlertPresentException:
+                try:
+                    self.driver.switch_to.alert.dismiss()
+                except Exception:
+                    pass
+                return []
+            except Exception as e:
+                last_err = e
+                print(f" [!] Erro no Fetcher (tentativa {attempt + 1}/{max_attempts}): {e}")
+                # Driver is likely hung — full restart, not just a page reload.
+                self._restart_driver()
+        else:
+            print(f" [!] Erro no Fetcher após {max_attempts} tentativas: {last_err}")
             return []
 
         if result is None:
@@ -307,10 +401,7 @@ class InmetClient:
         return []
 
     def quit(self):
-        try:
-            self.driver.quit()
-        except Exception:
-            pass
+        self._kill_driver()
 
 
 def _month_bounds(date_ddmmyyyy):
